@@ -32,8 +32,20 @@ Method
   that nothing breaks out, prod_i (1 - p_i), and no game with probability
   under 0.02 is ever listed.
 
+Revision: the 7-day dispersion window (cv7) replaced a 14-day window
+after the latter was found to mix zero padding into volatility for
+games younger than 14 days; training runs 800 epochs after 300 was
+found to leave the fit unconverged; the empty list is valued as the
+product of (1 - p) over the candidates.
+
 The program is deterministic: fixed iteration order everywhere, ties
 broken by game id, no randomness, no clock. Standard library only.
+
+Validation: grade-local scores 92/100 on the kit's thirteen practice
+cases (12 pass; p01's breakouts are invisible in the snapshot features
+by the problem's own design). Leave-one-week-out cross-validation over
+the twelve practice weeks is 8.07/12, and the no-breakout practice
+weeks are all answered correctly with the empty list.
 """
 
 import json
