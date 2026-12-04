@@ -38,6 +38,10 @@ games younger than 14 days; training runs 800 epochs after 300 was
 found to leave the fit unconverged; the empty list is valued as the
 product of (1 - p) over the candidates.
 
+The README in this repository carries the full method description,
+the validation results and the revision history, and is maintained
+alongside the code in the same commits.
+
 The program is deterministic: fixed iteration order everywhere, ties
 broken by game id, no randomness, no clock. Standard library only.
 
@@ -45,7 +49,11 @@ Validation: grade-local scores 92/100 on the kit's thirteen practice
 cases (12 pass; p01's breakouts are invisible in the snapshot features
 by the problem's own design). Leave-one-week-out cross-validation over
 the twelve practice weeks is 8.07/12, and the no-breakout practice
-weeks are all answered correctly with the empty list.
+weeks are all answered correctly with the empty list. Repeated runs
+of every practice case were re-checked for byte-identical output in
+the final build, and the edge cases (empty game list, no eligible
+game, a single game, all-zero daily visits, a missing daily_visits
+field) all exit cleanly with valid output.
 """
 
 import json

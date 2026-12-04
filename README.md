@@ -63,6 +63,11 @@ answer for a week in which nothing breaks out.
   byte-identical output.
 - Fast: worst case about 0.07 s per snapshot against the 2 s cap,
   including interpreter startup.
+- Re-verified for the final build: repeated runs of all thirteen
+  practice cases produce byte-identical output, and the edge cases
+  (empty game list, no game under the visit cap, a single game,
+  all-zero daily visits, a missing `daily_visits` field) all exit
+  cleanly with valid output.
 
 ## Revision history
 
@@ -76,6 +81,10 @@ answer for a week in which nothing breaks out.
   history (cv7); the 14-day window had mixed zero padding into
   volatility for games younger than 14 days. Leave-one-week-out CV
   8.07/12; practice score unchanged at 92/100.
+- **6b0e507** — documentation round: the module docstring in
+  `main.py` gained Validation and Revision sections, and this README
+  was rewritten in full. No executable code, weights or
+  hyperparameters changed; practice score unchanged at 92/100.
 
 ## Usage
 
