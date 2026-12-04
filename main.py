@@ -1,270 +1,388 @@
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot JSON per case from the input directory
-(MAKEFUN_INPUT_DIR, default /input), writes {"ranked": [...]} to the
-matching file in the output directory (MAKEFUN_OUTPUT_DIR, default /output).
+For every game in a weekly snapshot whose total visits are still under
+25,000, estimate the probability that it passes 100,000 visits within the
+next 30 days, then answer with the shortlist that maximises the expected
+contest score.
 
 Method
 ------
-For every game under 25,000 visits we estimate the probability that it
-passes 100,000 visits within 30 days, with an ensemble of logistic
-regressions (25 bags) over hand-built features of the snapshot:
+* 28 features per game, all computed from the snapshot itself: recent
+  visit levels (7/3/1-day means, logged), log-scale growth slopes over
+  14 and 7 days, week-over-week and 3d-vs-7d log ratios, volatility and
+  one-day spike share, favorites share (raw, logged, and as a z-score
+  inside the snapshot), session length (raw and z), age, the share of
+  lifetime visits that arrived in the last two weeks, the fraction of
+  non-zero days, three damped geometric projections of the next 30 days
+  plus a flat projection (each measured against the visits still needed
+  to reach 100,000), slope-by-quality interaction terms, and two
+  platform-wide drift statistics shared by every game of the snapshot.
+* The probability comes from an ensemble of 25 logistic regressions
+  fitted on the twelve public practice snapshots (week-level bootstrap
+  bags over one shared standardisation); their fitted coefficients are
+  the tables MU, SD and BAGS below.
+* Shortlist policy: if the platform's median week-over-week drift is
+  below -0.09 the week looks dead and the answer is the empty list.
+  Otherwise candidates are ordered by probability (ties by id) and the
+  list length k in 0..10 with the best expected score wins, where a list
+  of length k earns sum_i p_i / log2(i + 1) over a denominator set by the
+  expected number of breakouts, the empty list is worth the probability
+  that nothing breaks out, prod_i (1 - p_i), and no game with probability
+  under 0.02 is ever listed.
 
-* level and momentum of the 14 daily counts (means of the last 7 / 3 / 1
-  days, log-linear slopes, week-over-week ratios),
-* three geometric projections of the daily curve that carry the fitted
-  growth forward 30 days with different rate caps and fade rates, each
-  compared against the visits still needed to reach 100,000,
-* staying-power proxies: favorites share and average session length, both
-  raw and as within-snapshot z-scores, plus their interaction with the
-  recent growth slope,
-* shape penalties: coefficient of variation and single-day spike share,
-* platform context: the median week-over-week drift of every game in the
-  snapshot (established ones included).
-
-The ensemble's weights were fitted offline on the 12 public practice
-snapshots shipped in the competition kit (about 2,300 eligible games with
-known outcomes) and are embedded below as data.
-
-Picking the list: the score rewards correct picks weighted by rank and
-divides by the same weights summed over max(#picks, #breakouts), so extra
-picks are free while the list is no longer than the number of breakouts
-and costly beyond it. We therefore choose the list length that maximises
-the expected score under the model's own probabilities, taking the
-expected breakout count as the sum of all probabilities, and we keep the
-empty list as a candidate worth the probability that nothing breaks out,
-prod(1 - p_i) over all eligible games. On top of that, a week whose
-whole platform drifts down hard (median ratio below -0.09, the signature
-of the simulated "nothing broke out" weeks, which are weaker than merely
-quiet weeks) gets an empty list outright: any pick there scores 0.
-
-Everything is deterministic: fixed weights, sorted iteration, ties broken
-by game id. Standard library only.
+The program is deterministic: fixed iteration order everywhere, ties
+broken by game id, no randomness, no clock. Standard library only.
 """
 
 import json
 import math
 import os
-import sys
 
-# Fitted ensemble (feature order, standardisation, per-bag weights/bias).
-_WEIGHTS = json.loads(r"""{"features":["cv","fav_share","fav_z","log_age","log_fav_share","log_flat","log_last1","log_last3","log_last7","log_needed","log_proj_a","log_proj_b","log_proj_c","log_ratio37","log_ratio73","log_visits","nz_frac","plat_agg_ratio","plat_med_ratio","recent_share","sess","sess_z","slope14","slope7","slope7_z","slope_x_fav","slope_x_sess","spike"],"mu":[0.740038,0.052467,0.0,3.572775,-3.106906,-3.451369,4.727516,4.712229,4.624823,11.446982,-2.91646,-3.072845,-3.040107,0.087406,1.081104,8.060291,0.852258,0.198322,0.020148,0.547756,13.89871,0.0,0.015304,0.015721,0.0,0.003821,0.003841,0.205903],"sd":[0.791649,0.029847,1.0,1.581743,0.582591,1.582688,1.571009,1.546112,1.50224,0.071477,2.450416,2.155358,2.212123,0.399649,1.931331,1.31499,0.287697,0.16247,0.135099,0.369869,7.748136,1.0,0.086717,0.129024,1.0,0.122493,0.125498,0.183199],"bags":[{"w":[-0.220389,0.120925,0.083991,-0.190505,0.254741,0.046843,0.285583,0.136828,0.057167,0.092795,0.31321,0.327967,0.551002,0.31446,-0.114653,0.029897,-0.004929,0.375262,0.591574,0.134612,0.037464,0.040045,0.259499,-0.234259,-0.334415,0.026693,-0.01568,-0.126008],"b":-4.861914},{"w":[-0.213182,0.072725,0.03984,-0.197133,0.207515,0.011316,0.364759,0.105339,0.029689,0.228619,0.380613,0.37611,0.33378,0.295926,-0.134095,0.092743,-0.005088,0.136381,0.422886,0.104939,0.145625,0.150749,0.249383,-0.194069,-0.300684,0.165534,-0.034357,-0.068603],"b":-4.832975},{"w":[-0.290187,0.158446,0.146411,-0.161681,0.274936,-0.010672,0.340397,0.153112,-0.000369,0.193782,0.353992,0.352733,0.448927,0.593728,-0.067408,0.024979,-0.041894,0.585399,0.662632,-0.11742,-0.007998,0.043888,0.166241,-0.189644,-0.368046,-0.214856,0.102319,-0.161535],"b":-4.559339},{"w":[-0.269197,0.052425,0.113906,-0.335209,0.347891,-0.061003,0.441759,0.118485,-0.042215,0.335208,0.489136,0.460871,0.323776,0.617062,-0.358529,0.105027,-0.050406,-0.004201,0.420744,-0.081447,0.093912,0.194176,0.300956,-0.294323,-0.428745,-0.103451,-0.026453,-0.054808],"b":-4.674244},{"w":[-0.231757,0.117385,0.117204,-0.178682,0.322653,-0.038758,0.320661,0.122492,-0.028913,0.151644,0.392472,0.376697,0.538212,0.582563,-0.14206,-0.004282,-0.002021,0.144672,0.526526,-0.048115,0.024423,0.075679,0.196944,-0.280883,-0.420386,-0.148947,0.047455,-0.080616],"b":-4.66859},{"w":[-0.363475,0.091928,0.10407,-0.150148,0.325944,0.017188,0.364347,0.151911,0.038622,0.285853,0.462332,0.424468,0.285601,0.442516,-0.113103,0.137152,-0.059148,-0.048552,0.487923,-0.015921,0.019968,0.06842,0.343495,-0.191102,-0.353797,-0.038347,0.039437,-0.275892],"b":-4.766671},{"w":[-0.228005,0.116355,0.139299,-0.205518,0.298326,-0.051584,0.342458,0.099414,-0.037404,0.262254,0.380367,0.382619,0.54631,0.525199,-0.229102,0.028015,0.00957,0.168922,0.512265,-0.054832,0.040688,0.075553,0.238081,-0.301989,-0.376293,-0.093517,-0.00842,-0.045586],"b":-4.66297},{"w":[-0.254203,0.057582,0.034584,-0.361327,0.39646,-0.054002,0.445129,0.11404,-0.035304,0.281274,0.514363,0.471613,0.301244,0.573888,-0.374628,0.09024,-0.047065,0.004513,0.309578,0.022151,0.125974,0.242175,0.307648,-0.283964,-0.459079,-0.063537,-0.055373,-0.05295],"b":-4.681927},{"w":[-0.144375,0.070455,0.069751,-0.26794,0.278813,-0.058502,0.312022,0.061355,-0.048999,0.121365,0.373477,0.376842,0.624254,0.421545,-0.215076,-0.005554,-0.010513,0.102876,0.431327,0.10794,0.134568,0.146949,0.233016,-0.339273,-0.393615,-0.002834,-0.029122,0.031519],"b":-4.78896},{"w":[-0.339933,0.096144,0.067727,-0.070792,0.323648,0.092036,0.293969,0.219552,0.107692,0.082735,0.404084,0.346008,0.258609,0.444573,0.013592,0.07682,0.020528,0.220989,0.337117,0.088198,0.0176,0.038584,0.21694,-0.209311,-0.323973,-0.001032,0.075252,-0.347043],"b":-4.877833},{"w":[-0.34687,0.143119,0.108936,-0.219575,0.339686,-0.032704,0.372339,0.148114,-0.02153,0.156093,0.406666,0.406456,0.531069,0.653933,-0.168287,0.047802,-0.088167,0.19941,0.577044,-0.098792,-0.00647,0.050078,0.232523,-0.257742,-0.431026,-0.187967,0.09756,-0.182959],"b":-4.636957},{"w":[-0.281712,0.112762,0.069153,-0.100259,0.321252,0.051508,0.313039,0.184204,0.062844,0.053043,0.364152,0.342551,0.459812,0.476401,-0.016396,0.03625,0.007824,0.140349,0.391253,0.067207,0.009186,0.022144,0.198164,-0.277158,-0.379583,-0.01758,0.079666,-0.197427],"b":-4.801353},{"w":[-0.289938,0.11803,0.068066,-0.164561,0.229334,0.011609,0.346416,0.137312,0.02359,0.131851,0.37014,0.366522,0.387075,0.442543,-0.013239,0.082555,-0.063326,0.142946,0.537268,-0.005689,0.065942,0.068673,0.218486,-0.205813,-0.325701,0.047677,0.070967,-0.173688],"b":-4.745831},{"w":[-0.251157,0.107936,0.059307,-0.258373,0.288694,-0.064084,0.41653,0.0815,-0.047971,0.28873,0.395275,0.416454,0.564694,0.495615,-0.279332,0.06953,-0.044021,-0.068795,0.47654,-0.001463,0.076507,0.159065,0.259392,-0.302941,-0.439064,-0.000318,-0.033003,0.011799],"b":-4.679809},{"w":[-0.26525,0.141342,0.116017,-0.305478,0.281568,-0.077821,0.367276,0.095865,-0.065785,0.284338,0.403948,0.40281,0.451813,0.61815,-0.207621,0.067839,-0.094885,0.21464,0.573188,-0.172978,0.068101,0.132872,0.232738,-0.223339,-0.399479,-0.213255,0.049609,-0.047268],"b":-4.670103},{"w":[-0.267463,0.094746,0.069537,-0.327773,0.311102,-0.0522,0.39662,0.088348,-0.036395,0.237899,0.421204,0.430791,0.478518,0.478598,-0.338591,0.098263,-0.090637,-0.074907,0.478442,0.033486,0.106002,0.146975,0.320153,-0.273997,-0.401419,-0.018883,-0.046185,-0.052285],"b":-4.729658},{"w":[-0.150698,0.072032,0.092554,-0.245669,0.288432,-0.033108,0.26402,0.073934,-0.018752,0.180469,0.426132,0.379283,0.389521,0.356513,-0.15522,0.043796,-0.055561,0.21908,0.383354,0.105593,0.122951,0.159438,0.283324,-0.238121,-0.331955,-0.054003,-0.022447,-0.040206],"b":-4.931398},{"w":[-0.220723,0.074549,0.052056,-0.279375,0.285138,-0.015905,0.332463,0.088752,-0.0017,0.145097,0.39412,0.390202,0.479688,0.349741,-0.213712,0.066782,-0.061041,0.073939,0.416953,0.142814,0.125717,0.130333,0.296259,-0.271818,-0.347565,0.045594,-0.028932,-0.061379],"b":-4.860707},{"w":[-0.279079,0.114642,0.046985,-0.257787,0.315881,-0.004972,0.36375,0.128711,0.013515,0.246445,0.442871,0.410382,0.265266,0.447142,-0.218887,0.119791,-0.072095,0.083118,0.449271,0.023713,0.100894,0.150297,0.31177,-0.201838,-0.345255,-0.024221,-0.040124,-0.15504],"b":-4.805456},{"w":[-0.155979,0.118858,0.053605,-0.22278,0.258735,-0.023998,0.318598,0.083213,-0.013423,0.146978,0.311012,0.339205,0.609983,0.372381,-0.219947,0.003043,0.014819,0.133971,0.535621,0.106527,0.088067,0.111702,0.230143,-0.276093,-0.392958,0.040852,-0.05818,0.019915],"b":-4.742866},{"w":[-0.295167,0.112519,0.129082,-0.255035,0.241945,-0.037376,0.356484,0.118987,-0.021417,0.304586,0.413248,0.3916,0.315588,0.540824,-0.09251,0.131391,-0.138799,0.071373,0.678296,-0.144638,0.06889,0.124469,0.26187,-0.172563,-0.352107,-0.170486,0.078053,-0.116836],"b":-4.771007},{"w":[-0.271561,0.134741,0.142942,-0.180445,0.287976,-0.012917,0.284628,0.119968,0.0001,0.210055,0.363388,0.354442,0.496959,0.463739,-0.129543,0.044265,-0.052734,0.389969,0.679459,-0.016446,0.000211,0.027497,0.272936,-0.22367,-0.332928,-0.121563,0.02952,-0.160997],"b":-4.734112},{"w":[-0.274381,0.114599,0.077683,-0.136781,0.294313,0.00593,0.347914,0.110565,0.026797,0.316158,0.357774,0.371923,0.517421,0.327014,-0.216766,0.074607,0.034326,0.0192,0.451832,0.069772,0.025947,0.057279,0.317003,-0.252032,-0.377596,0.063012,-0.0788,-0.094136],"b":-4.749067},{"w":[-0.247256,0.12326,0.071068,-0.154034,0.271372,0.047276,0.31698,0.153769,0.055711,0.041643,0.33759,0.351826,0.578276,0.385474,-0.055745,0.029815,0.00725,0.352533,0.6296,0.088674,0.026179,0.020535,0.238627,-0.268356,-0.378415,0.027389,0.04996,-0.150412],"b":-4.779092},{"w":[-0.192492,0.083012,0.098773,-0.258393,0.319913,-0.078746,0.297655,0.073499,-0.068984,0.159541,0.431283,0.402332,0.568089,0.543646,-0.16035,0.011519,-0.056111,0.036329,0.502179,-0.008541,0.097412,0.140452,0.235059,-0.301992,-0.420279,-0.141628,0.030791,-0.021521],"b":-4.772821}]}""")
-_FEATURES = _WEIGHTS["features"]
-_MU = _WEIGHTS["mu"]
-_SD = _WEIGHTS["sd"]
-_BAGS = _WEIGHTS["bags"]
+VISIT_CAP = 25000            # only games below this may be named
+BREAKOUT_AT = 100000.0       # visits a breakout reaches within 30 days
+MAX_PICKS = 10
+DEAD_WEEK_DRIFT = -0.09      # platform median drift below this -> empty
+MIN_PICK_PROB = 0.02
+RANK_WEIGHTS = tuple(1.0 / math.log2(i + 2) for i in range(MAX_PICKS))
 
-_RANK_W = [1.0 / math.log2(i + 2) for i in range(10)]
-_PLAT_EMPTY = -0.09
-_P_FLOOR = 0.02
+# Fitted on the twelve practice snapshots: shared standardisation ...
+MU = [8.060291, 11.446982, 4.624823, 4.712229, 4.727516, 0.015304, 0.015721, 1.081104, 0.087406, 0.740038, 0.205903, 0.052467, -3.106906, 0.0, 13.89871, 0.0, 3.572775, 0.547756, 0.852258, -2.915963, -3.072348, -3.00826, -3.451369, 0.003821, 0.003841, 0.003571, 0.019825, 0.198322]
+SD = [1.31499, 0.071477, 1.50224, 1.546112, 1.571009, 0.086717, 0.129024, 1.931331, 0.399649, 0.791649, 0.183199, 0.029847, 0.582591, 1.0, 7.748136, 1.0, 1.581743, 0.369869, 0.287697, 2.456698, 2.160652, 2.268098, 1.582688, 0.122493, 0.125498, 0.08511, 0.134885, 0.16247]
+# ... and the 25 bootstrap bags, each (weights, intercept).
+BAGS = [
+    ([0.064731, 0.170887, -0.020386, 0.131099, 0.613006, 0.26165, -0.962321, -0.502759, 0.583807, -0.400959, -0.006907, 0.079522, 0.526607, -0.053796, -0.028742, 0.046831, -0.378979, 0.067396, 0.029962, 0.340662, 0.469054, 0.897695, -0.036734, 0.032747, -0.240564, 0.295982, 0.997643, 0.094031], -5.275998),
+    ([0.163084, 0.283892, -0.118572, 0.122293, 0.68016, 0.224257, -1.008433, -0.6526, 0.918814, -0.555101, -0.085858, -0.019548, 0.740124, -0.046829, 0.088842, 0.1763, -0.667559, -0.116876, -0.135087, 0.72663, 0.671082, 0.485834, -0.139752, -0.13955, -0.167999, 0.206404, 0.616605, -0.145394], -5.469043),
+    ([0.242938, 0.530065, -0.079488, 0.078822, 0.810714, 0.217961, -0.93816, -0.591627, 0.603725, -0.515483, 0.114934, 0.043253, 0.555653, -0.081124, 0.102968, 0.168934, -0.511548, -0.033279, 0.017464, 0.530487, 0.615614, 0.607359, -0.112696, 0.095448, -0.239129, 0.189357, 0.523283, -0.02129], -5.459905),
+    ([0.148648, 0.489504, -0.17809, 0.096027, 0.691577, 0.159546, -1.130151, -0.549057, 1.040917, -0.678748, 0.082678, 0.069414, 0.622045, 0.005609, 0.023034, 0.223134, -0.578141, -0.442354, -0.18889, 0.635092, 0.640232, 0.861596, -0.197454, -0.235554, 0.003738, 0.058305, 0.756372, -0.248878], -5.365584),
+    ([0.088991, 0.312978, -0.144721, 0.124, 0.595797, 0.166751, -1.019542, -0.423511, 1.023707, -0.573991, -0.058569, 0.062216, 0.619549, 0.094996, 0.002423, 0.053569, -0.468902, -0.37175, -0.126397, 0.600617, 0.590883, 0.808379, -0.160834, -0.318048, 0.000178, 0.159441, 0.762121, -0.013913], -5.38968),
+    ([0.161669, 0.245669, -0.065132, 0.150353, 0.640373, 0.220673, -0.917062, -0.475361, 0.82649, -0.563182, -0.112565, 0.084371, 0.552894, -0.019955, 0.008169, 0.063716, -0.464275, -0.104717, -0.147085, 0.510568, 0.556708, 0.702963, -0.084329, -0.082423, -0.120421, 0.240449, 0.731519, -0.151743], -5.416422),
+    ([0.171242, 0.305832, -0.06511, 0.123568, 0.754434, 0.123796, -0.797118, -0.292718, 0.722787, -0.561319, -0.088148, 0.041711, 0.299787, 0.047775, 0.095186, 0.072976, -0.370961, -0.109896, -0.031224, 0.50235, 0.573555, 0.527575, -0.085431, 0.116425, -0.112123, 0.270844, 0.82947, -0.125725], -5.427407),
+    ([0.121158, 0.208192, -0.136575, 0.018546, 0.540238, 0.255755, -0.933809, -0.630836, 0.585118, -0.302956, 0.077108, -0.005882, 0.480958, 0.042775, 0.136499, 0.128145, -0.662561, 0.181365, -0.109993, 0.420223, 0.492043, 0.982585, -0.152876, -0.032771, -0.269951, 0.279667, 0.622919, 0.021604], -5.677931),
+    ([0.112368, 0.387668, 0.064316, 0.218587, 0.467852, 0.223911, -0.790287, -0.322229, 0.603885, -0.417078, -0.215175, 0.02796, 0.496139, 0.098802, -0.006597, -0.003178, -0.150782, -0.022951, 0.11032, 0.424026, 0.431714, 0.601823, 0.03522, -0.009301, -0.142832, 0.164197, 0.457775, 0.293313], -5.393078),
+    ([0.145763, 0.31919, -0.082717, 0.148333, 0.619196, 0.125514, -0.890551, -0.317158, 0.884776, -0.572903, -0.027157, 0.098523, 0.430729, 0.05005, 0.054832, 0.110153, -0.436564, -0.238652, -0.12302, 0.518252, 0.535411, 0.662542, -0.100299, -0.166835, -0.021189, 0.145407, 0.895366, -0.09158], -5.43167),
+    ([0.07605, 0.209415, -0.121968, 0.060559, 0.550206, 0.269785, -0.957644, -0.699334, 0.692749, -0.289854, 0.033317, -0.006811, 0.549201, 0.057558, 0.085498, 0.123051, -0.605925, 0.050081, -0.02853, 0.424313, 0.491694, 0.890401, -0.137362, -0.066292, -0.252966, 0.229579, 0.589514, 0.084813], -5.474116),
+    ([0.136379, 0.280729, -0.094479, 0.094483, 0.588807, 0.17803, -0.805512, -0.440101, 0.72066, -0.424584, -0.013375, 0.025488, 0.423544, 0.091922, 0.091896, 0.142617, -0.519474, -0.067105, -0.098381, 0.494746, 0.520678, 0.630552, -0.111307, -0.120804, -0.112718, 0.195447, 0.874181, -0.090813], -5.499614),
+    ([0.283836, 0.523313, -0.082224, 0.161342, 0.660091, 0.308313, -0.872894, -0.495165, 0.933249, -0.616767, -0.124268, 0.038635, 0.550776, 0.153628, 0.011096, 0.092855, -0.549631, -0.444989, -0.23136, 0.60644, 0.613135, 0.505241, -0.110175, -0.276851, 0.003389, 0.116361, 0.8453, -0.117241], -5.444783),
+    ([0.148346, 0.263696, -0.080056, 0.099897, 0.652866, 0.161808, -0.774468, -0.285375, 0.687391, -0.531261, -0.090694, 0.073203, 0.370482, 0.070445, 0.020141, 0.050343, -0.372912, -0.091673, -0.120704, 0.480876, 0.540091, 0.661942, -0.096971, -0.053014, -0.044551, 0.256622, 0.902612, -0.170896], -5.432599),
+    ([0.163502, 0.461313, -0.111733, 0.113468, 0.537708, 0.285201, -0.860724, -0.601756, 0.858964, -0.413201, -0.004986, 0.102405, 0.501866, 0.114736, 0.066212, 0.14987, -0.573041, -0.340968, -0.151395, 0.468416, 0.501194, 0.708754, -0.132173, -0.246793, -0.035529, 0.034587, 0.857756, 0.101617], -5.422636),
+    ([0.131389, 0.159304, -0.119143, 0.122379, 0.532846, 0.247665, -0.812963, -0.612492, 0.921288, -0.489123, -0.09015, 0.041045, 0.584191, 0.070837, 0.036645, 0.148329, -0.686856, -0.168417, -0.272698, 0.516278, 0.527146, 0.673256, -0.12969, -0.332804, -0.047657, 0.164061, 0.866955, -0.013752], -5.527781),
+    ([0.264107, 0.483981, -0.010716, 0.153603, 0.721415, 0.228137, -0.823205, -0.450924, 0.634521, -0.534096, -0.141794, -0.014765, 0.619987, -0.063545, 0.089631, 0.149408, -0.39212, -0.037759, 0.011672, 0.660905, 0.641709, 0.313447, -0.047072, 0.069881, -0.196194, 0.193604, 0.402856, 0.12819], -5.538766),
+    ([0.185213, 0.392439, -0.188063, 0.015503, 0.742691, 0.164019, -1.006891, -0.586337, 0.766888, -0.558472, 0.094505, 0.04965, 0.511837, -0.014865, 0.108373, 0.210072, -0.662154, -0.130914, -0.132331, 0.588148, 0.636741, 0.79888, -0.206974, -0.042753, -0.168766, 0.182858, 0.689305, -0.161042], -5.495228),
+    ([0.176023, 0.329365, -0.22738, 0.016988, 0.675348, 0.219845, -1.043828, -0.692407, 0.920418, -0.531976, 0.079374, 0.088904, 0.480323, 0.044759, 0.146215, 0.181002, -0.766152, -0.242428, -0.198412, 0.51362, 0.593382, 0.956369, -0.238656, -0.157035, -0.119797, 0.137432, 0.743061, -0.121049], -5.503971),
+    ([0.073793, 0.32028, -0.094651, 0.185371, 0.626034, 0.176892, -1.070913, -0.418351, 1.07292, -0.629269, -0.136435, 0.125382, 0.629176, 0.055034, -0.083545, 0.018449, -0.343798, -0.394073, -0.138388, 0.565864, 0.58082, 0.846279, -0.113597, -0.304905, 0.028786, 0.174214, 0.722095, 0.12248], -5.284862),
+    ([0.269485, 0.51162, -0.156921, 0.048823, 0.706234, 0.286527, -0.973762, -0.639528, 0.77873, -0.500121, 0.032839, 0.010532, 0.571988, 0.06337, 0.104338, 0.166061, -0.636132, -0.236624, -0.12404, 0.624006, 0.645669, 0.626352, -0.18419, -0.083547, -0.167436, 0.150747, 0.647996, -0.08584], -5.495865),
+    ([0.15455, 0.289076, -0.04044, 0.082826, 0.691291, 0.188079, -0.796237, -0.439983, 0.472438, -0.42828, 0.079271, 0.040905, 0.369481, -0.017387, 0.090299, 0.068284, -0.474162, 0.182749, -0.014208, 0.352641, 0.484306, 0.790832, -0.062948, 0.142061, -0.248489, 0.33584, 0.760276, -0.089454], -5.545703),
+    ([0.210303, 0.470825, -0.060195, 0.123579, 0.678413, 0.204742, -0.845127, -0.572721, 0.704353, -0.472984, 0.02518, 0.020491, 0.496703, -0.000131, 0.108008, 0.256981, -0.544194, -0.041405, -0.109176, 0.56279, 0.574135, 0.494785, -0.088583, -0.036872, -0.150901, 0.119729, 0.855874, -0.1811], -5.572896),
+    ([0.23431, 0.440701, -0.150289, 0.059189, 0.668335, 0.245203, -0.880433, -0.57499, 0.793904, -0.528069, 0.046881, 0.022669, 0.442555, 0.117421, 0.104917, 0.182745, -0.644174, -0.227957, -0.211194, 0.525384, 0.580163, 0.703605, -0.170362, -0.155507, -0.067394, 0.118221, 0.901277, -0.208285], -5.514951),
+    ([0.195807, 0.494808, -0.164317, 0.050667, 0.653265, 0.263832, -1.035507, -0.675614, 0.813667, -0.431417, 0.072195, 0.002576, 0.542137, 0.092603, 0.086594, 0.200097, -0.612918, -0.205805, -0.09181, 0.527235, 0.579239, 0.836709, -0.187823, -0.097323, -0.139517, 0.102107, 0.742369, -0.155391], -5.456798),
+]
 
 
-def _slope(xs, ys):
+# ---------------------------------------------------------------------------
+# Feature extraction. The vector layout is fixed:
+#   0 log visits        1 log visits still needed   2 log mean visits, 7d
+#   3 log mean, 3d      4 log visits, last day      5 log slope, 14d
+#   6 log slope, 7d     7 log week/week             8 log 3d vs 7d
+#   9 coef. of var.    10 biggest-day share        11 favorites share
+#  12 log fav. share   13 fav. share z             14 session minutes
+#  15 session z        16 log age in days          17 last-14d share
+#  18 non-zero days    19-21 log projections       22 log flat projection
+#  23 slope x fav z    24 slope x session z        25 slope14 x session z
+#  26 platform drift (median)                     27 platform drift (sum)
+# ---------------------------------------------------------------------------
+
+def _line_slope(xs, ys):
+    """Ordinary least squares slope; 0.0 when it is not defined."""
     n = len(xs)
     if n < 2:
         return 0.0
     mx = sum(xs) / n
     my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    num = 0.0
+    den = 0.0
+    for x, y in zip(xs, ys):
+        dx = x - mx
+        num += dx * (y - my)
+        den += dx * dx
+    return num / den if den != 0.0 else 0.0
 
 
-def _geo_proj(daily, rate_cap, damp, days=30):
-    """Project the next `days` visits: log-linear fit on the positive days,
-    slope capped, then step forward shrinking the daily growth rate."""
-    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
-    if len(pts) < 3:
-        return float(daily[-1] * days) if daily else 0.0
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    slope = _slope(xs, ys)
-    level = ys[-1] - slope * xs[-1]
-    slope = max(-0.25, min(rate_cap, slope))
-    last_x = len(daily) - 1
-    cur = math.exp(level + slope * last_x)
-    tot = 0.0
-    r = slope
-    for _ in range(days):
-        r *= damp
-        cur *= math.exp(r)
-        tot += cur
-    return tot
+def _growth_slope(daily, first, last):
+    """Slope of log daily visits over day indices [first, last).
+
+    Only positive days carry a log; with fewer than three of them the
+    slope is reported as None so callers can fall back.
+    """
+    xs = []
+    ys = []
+    for i in range(first, last):
+        v = daily[i]
+        if v > 0.0:
+            xs.append(float(i))
+            ys.append(math.log(v))
+    if len(xs) < 3:
+        return None
+    return _line_slope(xs, ys)
 
 
-def _game_features(g):
-    d = [float(v) for v in g.get("daily_visits", [])]
-    n = len(d)
-    visits = float(g.get("visits", 0))
-    favs = float(g.get("favorites", 0))
-    sess = float(g.get("avg_session_min", 0.0))
-    age = float(g.get("days_since_release", 1))
-    needed = max(1.0, 100000.0 - visits)
+def _project_month(daily, rate_cap, damp):
+    """Total visits over the next 30 days under a damped log-linear trend.
 
-    total14 = sum(d)
-    last7 = sum(d[-7:]) / 7.0 if n >= 7 else (total14 / n if n else 0.0)
-    first7 = sum(d[:7]) / 7.0 if n >= 7 else 0.0
-    last3 = sum(d[-3:]) / 3.0 if n >= 3 else (total14 / n if n else 0.0)
-    last1 = d[-1] if n else 0.0
-    mean14 = total14 / n if n else 0.0
-    var = sum((v - mean14) ** 2 for v in d) / n if n else 0.0
-    cv = (math.sqrt(var) / mean14) if mean14 > 0 else 0.0
-    spike = (max(d) / total14) if total14 > 0 else 0.0
-    nz = [v for v in d if v > 0]
-    pts = [(i, math.log(v)) for i, v in enumerate(d) if v > 0]
-    slope14 = _slope([p[0] for p in pts], [p[1] for p in pts]) if len(pts) >= 3 else 0.0
-    pts7 = [(i, math.log(v)) for i, v in enumerate(d[-7:], start=max(0, n - 7)) if v > 0]
-    slope7 = _slope([p[0] for p in pts7], [p[1] for p in pts7]) if len(pts7) >= 3 else slope14
+    The fitted daily growth rate is clipped, then shrunk by `damp` after
+    every simulated day, so a hot streak cools geometrically instead of
+    compounding unchecked for a month.
+    """
+    n = len(daily)
+    xs = []
+    ys = []
+    for i, v in enumerate(daily):
+        if v > 0.0:
+            xs.append(float(i))
+            ys.append(math.log(v))
+    if len(xs) < 3:
+        return float(daily[-1] * 30) if n else 0.0
+    slope = _line_slope(xs, ys)
+    if slope > rate_cap:
+        slope = rate_cap
+    elif slope < -0.25:
+        slope = -0.25
+    # Anchor the trend line on the last positive day, read it at day n-1.
+    level = ys[-1] + slope * ((n - 1) - xs[-1])
+    cur = math.exp(level)
+    total = 0.0
+    rate = slope
+    for _ in range(30):
+        rate *= damp
+        cur *= math.exp(rate)
+        total += cur
+    return total
 
-    proj_a = _geo_proj(d, 0.30, 0.995)
-    proj_b = _geo_proj(d, 0.30, 0.97)
-    proj_c = _geo_proj(d, 0.18, 0.99)
+
+def _own_features(game):
+    """Features of one game that need nothing else from the snapshot."""
+    daily = [float(v) for v in (game.get("daily_visits") or [])]
+    n = len(daily)
+    visits = float(game.get("visits") or 0)
+    favs = float(game.get("favorites") or 0)
+    sess = float(game.get("avg_session_min") or 0.0)
+    age = float(game.get("days_since_release") or 1)
+    if age < 1.0:
+        age = 1.0
+    needed = BREAKOUT_AT - visits
+    if needed < 1.0:
+        needed = 1.0
+
+    total = sum(daily)
+    win7 = daily[-7:] if n >= 7 else daily
+    win3 = daily[-3:] if n >= 3 else daily
+    head7 = daily[:7] if n >= 7 else daily
+    mean7 = sum(win7) / len(win7) if win7 else 0.0
+    mean3 = sum(win3) / len(win3) if win3 else 0.0
+    mean_first7 = sum(head7) / len(head7) if head7 else 0.0
+    last_day = daily[-1] if n else 0.0
+    mean_all = total / n if n else 0.0
+    if n and mean_all > 0.0:
+        spread = math.sqrt(sum((v - mean_all) ** 2 for v in daily) / n)
+        cv = spread / mean_all
+    else:
+        cv = 0.0
+    spike = (max(daily) / total) if total > 0.0 else 0.0
+
+    s14 = _growth_slope(daily, 0, n)
+    slope14 = 0.0 if s14 is None else max(-0.3, min(0.45, s14))
+    s7 = _growth_slope(daily, max(0, n - 7), n)
+    slope7 = slope14 if s7 is None else max(-0.3, min(0.45, s7))
+
+    log_needed = math.log(needed)
+    proj_a = _project_month(daily, 0.30, 0.995)
+    proj_b = _project_month(daily, 0.30, 0.97)
+    proj_c = _project_month(daily, 0.18, 0.99)
 
     return {
         "log_visits": math.log1p(visits),
-        "log_needed": math.log(needed),
-        "log_last7": math.log1p(last7),
-        "log_last3": math.log1p(last3),
-        "log_last1": math.log1p(last1),
-        "slope14": max(-0.3, min(0.45, slope14)),
-        "slope7": max(-0.3, min(0.45, slope7)),
-        "log_ratio73": math.log((last7 + 1.0) / (first7 + 1.0)),
-        "log_ratio37": math.log((last3 + 1.0) / (last7 + 1.0)),
+        "log_needed": log_needed,
+        "log_last7": math.log1p(mean7),
+        "log_last3": math.log1p(mean3),
+        "log_last1": math.log1p(last_day),
+        "slope14": slope14,
+        "slope7": slope7,
+        "log_ratio73": math.log((mean7 + 1.0) / (mean_first7 + 1.0)),
+        "log_ratio37": math.log((mean3 + 1.0) / (mean7 + 1.0)),
         "cv": cv,
         "spike": spike,
-        "fav_share": (favs / visits) if visits > 0 else 0.0,
+        "fav_share": (favs / visits) if visits > 0.0 else 0.0,
         "log_fav_share": math.log((favs + 1.0) / (visits + 20.0)),
         "sess": sess,
         "log_age": math.log(age),
-        "recent_share": (total14 / visits) if visits > 0 else 1.0,
-        "nz_frac": (len(nz) / n) if n else 0.0,
-        "log_proj_a": math.log1p(proj_a) - math.log(needed),
-        "log_proj_b": math.log1p(proj_b) - math.log(needed),
-        "log_proj_c": math.log1p(proj_c) - math.log(needed),
-        "log_flat": math.log1p(last7 * 30.0) - math.log(needed),
+        "recent_share": (total / visits) if visits > 0.0 else 1.0,
+        "nz_frac": (sum(1 for v in daily if v > 0.0) / n) if n else 0.0,
+        "log_proj_a": math.log1p(proj_a) - log_needed,
+        "log_proj_b": math.log1p(proj_b) - log_needed,
+        "log_proj_c": math.log1p(proj_c) - log_needed,
+        "log_flat": math.log1p(mean7 * 30.0) - log_needed,
     }
 
 
-def _snapshot_context(games):
+def _platform_drift(games):
+    """(median, aggregate) log ratio of last-7d to first-7d visits.
+
+    Only games with a full 14-day history vote. A falling platform is
+    the signature of a week in which nothing breaks out.
+    """
     ratios = []
-    tot_first = 0.0
-    tot_last = 0.0
-    for g in games:
-        d = g.get("daily_visits", [])
+    sum_first = 0.0
+    sum_last = 0.0
+    for game in games:
+        d = game.get("daily_visits") or []
         if len(d) >= 14:
-            f = sum(d[:7])
-            l = sum(d[-7:])
-            tot_first += f
-            tot_last += l
-            if f > 0:
+            f = float(sum(d[:7]))
+            l = float(sum(d[-7:]))
+            sum_first += f
+            sum_last += l
+            if f > 0.0:
                 ratios.append(math.log((l + 1.0) / (f + 1.0)))
+    if not ratios:
+        return 0.0, 0.0
     ratios.sort()
-    med = ratios[len(ratios) // 2] if ratios else 0.0
-    agg = math.log((tot_last + 1.0) / (tot_first + 1.0)) if tot_first > 0 else 0.0
+    m = len(ratios)
+    if m % 2:
+        med = ratios[m // 2]
+    else:
+        med = 0.5 * (ratios[m // 2 - 1] + ratios[m // 2])
+    agg = math.log((sum_last + 1.0) / (sum_first + 1.0)) \
+        if sum_first > 0.0 else 0.0
     return med, agg
 
 
-def _zstats(vals):
-    n = len(vals)
-    if n == 0:
+def _mean_sd(values):
+    if not values:
         return 0.0, 1.0
-    m = sum(vals) / n
-    v = sum((x - m) ** 2 for x in vals) / n
-    s = math.sqrt(v)
-    return m, (s if s > 0 else 1.0)
+    mean = sum(values) / len(values)
+    var = sum((v - mean) ** 2 for v in values) / len(values)
+    sd = math.sqrt(var)
+    return mean, (sd if sd > 0.0 else 1.0)
 
 
-def _build_rows(games):
-    med, agg = _snapshot_context(games)
-    base = [_game_features(g) for g in games]
-    elig = [i for i, g in enumerate(games) if float(g.get("visits", 0)) < 25000]
-    fav_m, fav_s = _zstats([base[i]["fav_share"] for i in elig])
-    ses_m, ses_s = _zstats([base[i]["sess"] for i in elig])
-    slp_m, slp_s = _zstats([base[i]["slope7"] for i in elig])
-    for f in base:
-        f["plat_med_ratio"] = med
-        f["plat_agg_ratio"] = agg
-        f["fav_z"] = (f["fav_share"] - fav_m) / fav_s
-        f["sess_z"] = (f["sess"] - ses_m) / ses_s
-        f["slope7_z"] = (f["slope7"] - slp_m) / slp_s
-        f["slope_x_fav"] = f["slope7"] * f["fav_z"]
-        f["slope_x_sess"] = f["slope7"] * f["sess_z"]
-    return base, med
+def _snapshot_vectors(games):
+    """One 28-number feature vector per game, in snapshot order."""
+    drift_med, drift_agg = _platform_drift(games)
+    own = [_own_features(g) for g in games]
+    small = [i for i, g in enumerate(games)
+             if float(g.get("visits") or 0) < VISIT_CAP]
+    fav_m, fav_s = _mean_sd([own[i]["fav_share"] for i in small])
+    ses_m, ses_s = _mean_sd([own[i]["sess"] for i in small])
+    vectors = []
+    for o in own:
+        fav_z = (o["fav_share"] - fav_m) / fav_s
+        sess_z = (o["sess"] - ses_m) / ses_s
+        vectors.append([
+            o["log_visits"], o["log_needed"],
+            o["log_last7"], o["log_last3"], o["log_last1"],
+            o["slope14"], o["slope7"],
+            o["log_ratio73"], o["log_ratio37"],
+            o["cv"], o["spike"],
+            o["fav_share"], o["log_fav_share"], fav_z,
+            o["sess"], sess_z,
+            o["log_age"], o["recent_share"], o["nz_frac"],
+            o["log_proj_a"], o["log_proj_b"], o["log_proj_c"],
+            o["log_flat"],
+            o["slope7"] * fav_z, o["slope7"] * sess_z,
+            o["slope14"] * sess_z,
+            drift_med, drift_agg,
+        ])
+    return vectors, drift_med
 
 
-def _predict(f):
-    z = [(f[name] - _MU[j]) / _SD[j] for j, name in enumerate(_FEATURES)]
-    tot = 0.0
-    for bag in _BAGS:
-        logit = bag["b"]
-        for wj, zj in zip(bag["w"], z):
-            logit += wj * zj
-        logit = max(-30.0, min(30.0, logit))
-        tot += 1.0 / (1.0 + math.exp(-logit))
-    return tot / len(_BAGS)
+# ---------------------------------------------------------------------------
+# Model and shortlist policy
+# ---------------------------------------------------------------------------
+
+def _breakout_probability(vec):
+    """Mean sigmoid over the 25 fitted bags."""
+    z = [(vec[j] - MU[j]) / SD[j] for j in range(len(MU))]
+    total = 0.0
+    for weights, intercept in BAGS:
+        s = intercept
+        for j, w in enumerate(weights):
+            s += w * z[j]
+        if s > 30.0:
+            s = 30.0
+        elif s < -30.0:
+            s = -30.0
+        total += 1.0 / (1.0 + math.exp(-s))
+    return total / len(BAGS)
 
 
-def rank_games(games):
-    """Return the ranked shortlist of game ids for one snapshot."""
-    rows, plat_med = _build_rows(games)
-    if plat_med < _PLAT_EMPTY:
+def _choose(scored, drift_med):
+    """scored: [(game_id, probability)] over the eligible games.
+
+    Returns the expected-score-optimal prefix of the probability order,
+    or [] when the week looks dead or silence beats every list.
+    """
+    if drift_med < DEAD_WEEK_DRIFT or not scored:
         return []
-    scored = []
-    for g, f in zip(games, rows):
-        if float(g.get("visits", 0)) >= 25000:
-            continue
-        scored.append((str(g.get("id", "")), _predict(f)))
-    if not scored:
-        return []
-    scored.sort(key=lambda t: (-t[1], t[0]))
-    sump = sum(p for _, p in scored)
-    t_hat = max(1, min(10, int(round(sump))))
-    best_k = 0
-    best_e = 1.0
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    # The empty list scores 1 exactly when nothing breaks out, so its
+    # expected value is the chance that every candidate misses.
+    silence = 1.0
+    total_p = 0.0
     for _, p in scored:
-        best_e *= 1.0 - p
-    num = 0.0
-    for k in range(1, 11):
-        if k > len(scored) or scored[k - 1][1] < _P_FLOOR:
+        silence *= (1.0 - p)
+        total_p += p
+    expected_breakouts = int(round(total_p))
+    if expected_breakouts < 1:
+        expected_breakouts = 1
+    elif expected_breakouts > MAX_PICKS:
+        expected_breakouts = MAX_PICKS
+    best_len = 0
+    best_value = silence
+    gain = 0.0
+    for k in range(1, MAX_PICKS + 1):
+        if k > len(scored) or scored[k - 1][1] < MIN_PICK_PROB:
             break
-        num += scored[k - 1][1] * _RANK_W[k - 1]
-        e = num / sum(_RANK_W[:max(k, t_hat)])
-        if e > best_e:
-            best_e = e
-            best_k = k
-    return [gid for gid, _ in scored[:best_k]]
+        gain += scored[k - 1][1] * RANK_WEIGHTS[k - 1]
+        span = k if k > expected_breakouts else expected_breakouts
+        denom = sum(RANK_WEIGHTS[:span])
+        value = gain / denom
+        if value > best_value:
+            best_value = value
+            best_len = k
+    return [gid for gid, _ in scored[:best_len]]
 
 
-def _answer(snapshot):
-    games = snapshot.get("games") if isinstance(snapshot, dict) else None
-    if not isinstance(games, list):
-        return {"ranked": []}
-    return {"ranked": rank_games(games)}
+def rank_snapshot(games):
+    vectors, drift_med = _snapshot_vectors(games)
+    scored = []
+    for game, vec in zip(games, vectors):
+        if float(game.get("visits") or 0) < VISIT_CAP:
+            scored.append((str(game.get("id")), _breakout_probability(vec)))
+    return _choose(scored, drift_med)
 
+
+# ---------------------------------------------------------------------------
+# Driver: one case per run in the grader; locally, every .in file present.
+# ---------------------------------------------------------------------------
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = []
-    if os.path.isdir(in_dir):
-        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if names:
-        os.makedirs(out_dir, exist_ok=True)
-        for name in names:
-            with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-                snapshot = json.load(fh)
-            out_name = name[:-3] + ".out"
-            with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(_answer(snapshot)) + "\n")
-        return
-    # Fallback for manual runs: snapshot on stdin, answer on stdout.
     try:
-        data = sys.stdin.read()
-        if data.strip():
-            sys.stdout.write(json.dumps(_answer(json.loads(data))) + "\n")
-    except Exception:
-        pass
+        names = sorted(os.listdir(in_dir))
+    except OSError:
+        return
+    jobs = [name for name in names if name.endswith(".in")]
+    if not jobs:
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    for name in jobs:
+        with open(os.path.join(in_dir, name), encoding="utf-8") as f:
+            snapshot = json.load(f)
+        games = snapshot.get("games") or []
+        picks = rank_snapshot(games)
+        answer = json.dumps({"ranked": picks})
+        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(answer)
 
 
 if __name__ == "__main__":
