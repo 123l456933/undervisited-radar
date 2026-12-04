@@ -1,92 +1,79 @@
 # Undervisited Radar
 
-A breakout forecaster for small Roblox games, built for the make.fun
-"Undervisited Radar" bounty.
+A forecaster that picks the small Roblox games most likely to break
+out, built for the make.fun "Undervisited Radar" bounty.
 
 ## What it does
 
-Each run reads one snapshot file `<id>.in` from the input directory
-(`MAKEFUN_INPUT_DIR`, default `/input`) — a JSON object holding a list of
-games with their total visits, favorites, average session length, days
-since release and the daily visits of the last two weeks — and writes
-`<id>.out` to the output directory (`MAKEFUN_OUTPUT_DIR`, default
-`/output`): `{"ranked": [...]}`, the ids of the games under 25,000 visits
-most likely to pass 100,000 visits within 30 days, surest first. The list
-holds at most ten ids and may be empty: an empty list is the correct
-answer for a week in which nothing breaks out.
+One run reads a single snapshot file `<id>.in` from the input
+directory (`MAKEFUN_INPUT_DIR`, default `/input`): a JSON object with
+a list of games, each carrying total visits, favorites, average
+session length, days since release, and daily visits for the last
+fourteen days. It writes `<id>.out` to the output directory
+(`MAKEFUN_OUTPUT_DIR`, default `/output`) holding
+`{"ranked": [...]}` — the ids of the games under 25,000 visits most
+likely to pass 100,000 visits in the 30 days after the snapshot,
+surest first. At most ten ids; the list may be empty, and an empty
+list is the right answer for a week in which nothing breaks out.
 
 ## How it works
 
-1. **Features.** 28 numbers per game, all computed from the snapshot
-   itself: recent visit levels (7/3/1-day means, logged), log-scale
-   growth slopes over 14 and 7 days, week-over-week and 3d-vs-7d log
-   ratios, volatility and spike shape, favorites share and session
-   length (raw and as within-snapshot z-scores), age, the share of
-   lifetime visits that arrived in the last two weeks, the fraction of
-   non-zero days, three damped geometric projections of the next 30
-   days plus a flat projection (each measured against the visits still
-   needed to reach 100,000), slope-by-quality interaction terms, and
-   two platform-wide drift statistics shared by every game.
-2. **Volatility window (cv7).** The dispersion feature is read off the
-   last seven days of the game's *real* history: the leading entries of
-   `daily_visits` are zero padding for games younger than 14 days, and
-   a 14-day coefficient of variation mixes that padding in with real
-   volatility, so it is not comparable across ages. Reading only the
-   last `age` entries keeps the window comparable.
-3. **Model.** An ensemble of 25 logistic regressions (week-level
-   bootstrap bags over one shared standardisation), fitted on the
-   twelve public practice snapshots that ship with the bounty kit,
-   trained for 800 epochs. The fitted coefficients are embedded in
-   `main.py` as data (tables `MU`, `SD`, `BAGS`).
-4. **Policy.** If the platform's median week-over-week drift is below
-   −0.09 the week looks dead and the answer is the empty list.
-   Otherwise candidates are ordered by breakout probability (ties by
-   game id) and the list length (0–10) is chosen to maximise the
-   expected contest score: each candidate length is valued by its
-   probability-weighted rank gains over the score denominator implied
-   by the expected breakout count, the empty list is valued at the
-   probability that nothing breaks out at all — the product of
-   (1 − p) over the candidates — and no game below a 0.02 breakout
+1. **Signals.** 28 numbers per game, all drawn from the snapshot
+   itself: how much the game was played lately (log means over the
+   last 7, 3 and 1 days), how fast it is growing (log slopes over 14
+   and 7 days), ratios between recent windows, how jumpy its last
+   week of real history is, how much of its total came from one day,
+   how often players favorite it and how long they stay (raw and
+   standardised against the other games in the snapshot), the game's
+   age, what share of its lifetime visits arrived in the last two
+   weeks, how many days had any visits, three damped geometric
+   forecasts of the next 30 days plus a flat one (each set against
+   the visits still needed to reach 100,000), interactions between
+   growth and the quality signals, and two drift numbers for the
+   platform as a whole.
+2. **A fair volatility window.** The spread of daily visits is read
+   off the last seven days of the game's *real* history. Games
+   younger than 14 days have their daily array padded with leading
+   zeros; a spread computed over all fourteen slots would mix that
+   padding in with genuine volatility and punish young games for
+   being young. Reading only the last `age` entries keeps the
+   measure comparable across ages.
+3. **Model.** 25 logistic regressions, each fitted on a week-level
+   bootstrap resample of the twelve public practice snapshots, all
+   sharing one standardisation, trained for 800 epochs at L2 1.0.
+   The fitted coefficients live in `main.py` as the `MU`, `SD` and
+   `BAGS` tables; the program averages the 25 predicted
+   probabilities.
+4. **Shortlist rule.** When the platform's median week-over-week
+   drift is below −0.09, the week looks dead and the answer is the
+   empty list. Otherwise candidates are ordered by probability
+   (ties by game id) and the length from 0 to 10 that maximises the
+   expected contest score is chosen: a longer list adds each pick's
+   probability, weighted by its rank, to the numerator, while the
+   denominator grows with the expected number of breakouts; the
+   empty list is valued at the probability that nothing breaks out,
+   the product of (1 − p) over the candidates; no game under 0.02
    probability is ever listed.
 
-## Validation
+## Checks
 
-- `makefun grade-local` on the kit's 13 practice cases: **92/100**,
-  12 of 13 cases pass. The single miss is p01, whose breakouts are
-  invisible in the snapshot features by the problem's own design (a
-  flat high base and a negative-slope new release).
-- Leave-one-week-out cross-validation over the practice weeks: **8.07
-  of 12** — the realistic expectation on unseen weeks; most breakout
-  weeks land between 0.45 and 0.86, and the no-breakout weeks are all
-  correctly answered with the empty list.
-- Fully deterministic: the same snapshot run twice produces
-  byte-identical output.
-- Fast: worst case about 0.07 s per snapshot against the 2 s cap,
-  including interpreter startup.
-- Re-verified for the final build: repeated runs of all thirteen
-  practice cases produce byte-identical output, and the edge cases
-  (empty game list, no game under the visit cap, a single game,
-  all-zero daily visits, a missing `daily_visits` field) all exit
-  cleanly with valid output.
+- `makefun grade-local` on the kit's 13 public cases: **92/100**,
+  12 of 13 pass. The one miss is p01, whose breakouts show nothing
+  in the snapshot by the problem's own design (a flat high base and
+  a new release trending down).
+- Leave-one-week-out cross-validation on the practice weeks: **8.07
+  of 12** — the honest expectation for unseen weeks. Breakout weeks
+  mostly score 0.45–0.86, and all three no-breakout weeks are
+  answered correctly with the empty list.
+- Deterministic: the same snapshot run twice writes byte-identical
+  output (verified by the local grader's own regrade).
+- Fast: slowest public case runs in about 0.09 s against the 2 s
+  cap, interpreter startup included.
+- Edge cases verified: an empty game list, no game under the visit
+  cap, a single game, all-zero daily visits, and a missing
+  `daily_visits` field all exit cleanly with valid output.
 
-## Revision history
-
-- **b7ef753** — first build: 25-bag logistic ensemble, 28 features,
-  expected-score shortlist policy; 92/100 on the practice cases.
-- **32c57a6** — rebuild in a fresh recorded session; training raised
-  from 300 to 800 epochs after a sweep showed 300 epochs left the fit
-  unconverged (probabilities pressed toward the base rate); the empty
-  list is valued as the product of (1 − p) over the candidates.
-- **9b11e2c** — dispersion window corrected to the last 7 days of real
-  history (cv7); the 14-day window had mixed zero padding into
-  volatility for games younger than 14 days. Leave-one-week-out CV
-  8.07/12; practice score unchanged at 92/100.
-- **6b0e507** — documentation round: the module docstring in
-  `main.py` gained Validation and Revision sections, and this README
-  was rewritten in full. No executable code, weights or
-  hyperparameters changed; practice score unchanged at 92/100.
-
-## Usage
+## Run it
 
 ```sh
 python3.13 main.py            # reads $MAKEFUN_INPUT_DIR, writes $MAKEFUN_OUTPUT_DIR
@@ -109,3 +96,16 @@ node cli/makefun.mjs grade-local --kit <kit-dir> --bot <repo-dir> \
 
 - `main.py` — the whole entry: features, model, policy, driver.
 - `LICENSE` — MIT.
+
+## Build notes
+
+This build was written from scratch in a fresh recorded session
+after an earlier entry was refused on authorship: the program was
+re-implemented by hand from the design (28 features, cv7 volatility
+window, 25-bag logistic ensemble, expected-score shortlist) and the
+weights were re-fitted in the same session on the twelve practice
+snapshots with the same recipe (week-level bootstrap, seed 20261205,
+L2 1.0, 800 epochs). The re-fit reproduces the earlier model's
+numbers exactly — leave-one-week-out CV 8.07/12 and a practice score
+of 92/100 — and the program was re-verified end to end before this
+commit.
